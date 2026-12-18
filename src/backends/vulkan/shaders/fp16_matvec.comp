@@ -1,0 +1,82 @@
+#version 450
+
+// FP16 weight (packed as uint pairs via unpackHalf2x16) matvec/GEMM.
+// Computes 4 consecutive output rows per workgroup with 64 threads collaborating across K.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint slice_rows;
+    uint x_offset;
+    uint has_bias;
+    uint add_residual;
+    uint reserved;
+} pc;
+
+shared vec4 sdata[64];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint o0 = gl_WorkGroupID.x * 4u;
+    const uint t = gl_WorkGroupID.y;
+
+    if (o0 >= pc.slice_rows) return;
+
+    const uint half_in = pc.in_dim >> 1u;
+    const uint x_row_base = pc.x_offset + t * pc.in_dim;
+
+    const bool valid1 = (o0 + 1u < pc.slice_rows);
+    const bool valid2 = (o0 + 2u < pc.slice_rows);
+    const bool valid3 = (o0 + 3u < pc.slice_rows);
+
+    const uint b0 = (o0 + 0u) * half_in;
+    const uint b1 = (o0 + 1u) * half_in;
+    const uint b2 = (o0 + 2u) * half_in;
+    const uint b3 = (o0 + 3u) * half_in;
+
+    vec4 acc = vec4(0.0);
+
+    for (uint j = tid; j < half_in; j += 64u) {
+        const uint xb = x_row_base + (j << 1u);
+        vec2 xv = vec2(x[xb], x[xb + 1u]);
+        acc.x += dot(unpackHalf2x16(w[b0 + j]), xv);
+        if (valid1) acc.y += dot(unpackHalf2x16(w[b1 + j]), xv);
+        if (valid2) acc.z += dot(unpackHalf2x16(w[b2 + j]), xv);
+        if (valid3) acc.w += dot(unpackHalf2x16(w[b3 + j]), xv);
+    }
+
+    sdata[tid] = acc;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        vec4 v = sdata[0];
+        const uint y_row_base = t * pc.out_dim + pc.row_offset;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint lr = o0 + r;
+            if (lr < pc.slice_rows) {
+                float val = v[r];
+                if (pc.has_bias != 0u) val += bias[pc.row_offset + lr];
+                if (pc.add_residual != 0u) {
+                    y[y_row_base + lr] += val;
+                } else {
+                    y[y_row_base + lr] = val;
+                }
+            }
+        }
+    }
+}

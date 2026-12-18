@@ -1,0 +1,47 @@
+#version 450
+
+// Fused RMSNorm: y[r, i] = x[x_offset + r*dim + i] * rsqrt(mean(x^2) + eps) * (w[i] + weight_offset)
+// Supports in-place execution (y == x when x_offset == 0).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint dim;
+    uint x_offset;
+    float eps;
+    float weight_offset;
+} pc;
+
+shared float ssum[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint x_base = pc.x_offset + r * pc.dim;
+    const uint y_base = r * pc.dim;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        float v = x[x_base + i];
+        sum_sq += v * v;
+    }
+
+    ssum[tid] = sum_sq;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            ssum[tid] += ssum[tid + s];
+        }
+        barrier();
+    }
+
+    const float inv_rms = inversesqrt(ssum[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        y[y_base + i] = x[x_base + i] * inv_rms * (w[i] + pc.weight_offset);
+    }
+}

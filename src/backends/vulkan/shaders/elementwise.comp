@@ -1,0 +1,53 @@
+#version 450
+
+// Elementwise GPU ops:
+//   mode 0: a[i] = silu(a[i]) * b[i]      (SwiGLU)
+//   mode 1: a[i] = gelu(a[i]) * b[i]      (GeGLU)
+//   mode 2: a[i] += b[i]                  (Residual add)
+//   mode 3: a[i] = param * tanh(a[i] / param)  (Softcap)
+//   mode 4: a[i] = silu(a[i])
+//   mode 5: a[i] = gelu(a[i])
+//   mode 6: a[i] = max(0.0, a[i])         (ReLU)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint mode;
+    float param;
+} pc;
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float gelu_tanh(float x) {
+    const float kSqrt2OverPi = 0.7978845608028654;
+    const float inner = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+
+    const float v = a[i];
+    if (pc.mode == 0u) {
+        a[i] = silu(v) * b[i];
+    } else if (pc.mode == 1u) {
+        a[i] = gelu_tanh(v) * b[i];
+    } else if (pc.mode == 2u) {
+        a[i] = v + b[i];
+    } else if (pc.mode == 3u) {
+        a[i] = pc.param * tanh(v / pc.param);
+    } else if (pc.mode == 4u) {
+        a[i] = silu(v);
+    } else if (pc.mode == 5u) {
+        a[i] = gelu_tanh(v);
+    } else if (pc.mode == 6u) {
+        a[i] = max(0.0, v);
+    }
+}

@@ -1,0 +1,93 @@
+#version 450
+
+// Fused RoPE (NEOX & Interleaved) on Q and K + direct FP16 KV Cache write (via packHalf2x16).
+// Dispatch: (max(n_heads, n_kv_heads), seq_len, 1).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufQ { float q[]; };
+layout(std430, binding = 1) readonly buffer BufK { float k_in[]; };
+layout(std430, binding = 2) readonly buffer BufV { float v_in[]; };
+layout(std430, binding = 3) readonly buffer BufInvFreq { float inv_freq[]; };
+layout(std430, binding = 4) writeonly buffer BufKCache { uint k_cache[]; };
+layout(std430, binding = 5) writeonly buffer BufVCache { uint v_cache[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint pos_offset;
+    uint layer_kv_stride_u32;  // max_ctx * n_kv_heads * (head_dim / 2)
+    uint layer;
+    uint interleaved;          // 0 = NEOX, 1 = Interleaved
+} pc;
+
+shared float s_k[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint pos = pc.pos_offset + t;
+    const uint half_rot = pc.rotary_dim >> 1u;
+
+    // 1. Rotate Q in-place if h < n_heads
+    if (h < pc.n_heads) {
+        const uint q_base = (t * pc.n_heads + h) * pc.head_dim;
+        for (uint i = tid; i < half_rot; i += 64u) {
+            const float angle = float(pos) * inv_freq[i];
+            const float c = cos(angle);
+            const float s = sin(angle);
+            if (pc.interleaved == 0u) {
+                float x0 = q[q_base + i];
+                float x1 = q[q_base + i + half_rot];
+                q[q_base + i] = x0 * c - x1 * s;
+                q[q_base + i + half_rot] = x1 * c + x0 * s;
+            } else {
+                float x0 = q[q_base + 2u * i];
+                float x1 = q[q_base + 2u * i + 1u];
+                q[q_base + 2u * i] = x0 * c - x1 * s;
+                q[q_base + 2u * i + 1u] = x1 * c + x0 * s;
+            }
+        }
+    }
+
+    // 2. Rotate K into shared memory + pack K and V into FP16 KV cache if h < n_kv_heads
+    if (h < pc.n_kv_heads) {
+        const uint kv_in_base = (t * pc.n_kv_heads + h) * pc.head_dim;
+
+        // Copy full K head into shared memory first (handles rotary_dim < head_dim cleanly)
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            s_k[d] = k_in[kv_in_base + d];
+        }
+        barrier();
+
+        for (uint i = tid; i < half_rot; i += 64u) {
+            const float angle = float(pos) * inv_freq[i];
+            const float c = cos(angle);
+            const float s = sin(angle);
+            if (pc.interleaved == 0u) {
+                float x0 = s_k[i];
+                float x1 = s_k[i + half_rot];
+                s_k[i] = x0 * c - x1 * s;
+                s_k[i + half_rot] = x1 * c + x0 * s;
+            } else {
+                float x0 = s_k[2u * i];
+                float x1 = s_k[2u * i + 1u];
+                s_k[2u * i] = x0 * c - x1 * s;
+                s_k[2u * i + 1u] = x1 * c + x0 * s;
+            }
+        }
+        barrier();
+
+        const uint half_hd = pc.head_dim >> 1u;
+        const uint cache_base =
+            pc.layer * pc.layer_kv_stride_u32 + (pos * pc.n_kv_heads + h) * half_hd;
+        for (uint p = tid; p < half_hd; p += 64u) {
+            k_cache[cache_base + p] = packHalf2x16(vec2(s_k[2u * p], s_k[2u * p + 1u]));
+            v_cache[cache_base + p] =
+                packHalf2x16(vec2(v_in[kv_in_base + 2u * p], v_in[kv_in_base + 2u * p + 1u]));
+        }
+    }
+}

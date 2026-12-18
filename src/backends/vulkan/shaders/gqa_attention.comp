@@ -1,0 +1,140 @@
+#version 450
+
+// Tiled Flash-Attention style GQA Causal Attention reading GPU FP16 KV cache.
+// Zero max_ctx score scratch buffer; supports sliding window and logit softcap.
+// Dispatch: (n_heads, seq_len, 1). Supports head_dim <= 256 (even).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ { float q[]; };
+layout(std430, binding = 1) readonly buffer BufKCache { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer BufVCache { uint v_cache[]; };
+layout(std430, binding = 3) writeonly buffer BufOut { float out_buf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos_offset;
+    uint layer_kv_stride_u32;
+    uint layer;
+    uint sliding_window;
+    float attn_scale;
+    float logit_softcap;
+} pc;
+
+shared float s_q[256];
+shared float s_scores[64];
+shared float s_red[64];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+
+    const uint heads_per_kv = pc.n_heads / pc.n_kv_heads;
+    const uint kv_h = h / heads_per_kv;
+    const uint cur_pos = pc.pos_offset + t;
+    const uint start_pos =
+        (pc.sliding_window > 0u && cur_pos + 1u > pc.sliding_window)
+            ? (cur_pos + 1u - pc.sliding_window)
+            : 0u;
+
+    const uint q_base = (t * pc.n_heads + h) * pc.head_dim;
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        s_q[d] = q[q_base + d];
+    }
+    barrier();
+
+    const uint half_hd = pc.head_dim >> 1u;
+    const uint layer_base = pc.layer * pc.layer_kv_stride_u32;
+    const uint pos_stride = pc.n_kv_heads * half_hd;
+
+    float out_v[4];
+    out_v[0] = 0.0;
+    out_v[1] = 0.0;
+    out_v[2] = 0.0;
+    out_v[3] = 0.0;
+
+    float m_prev = -3.402823466e+38;
+    float l_prev = 0.0;
+
+    for (uint p0 = start_pos; p0 <= cur_pos; p0 += 64u) {
+        const uint tile_len = min(64u, cur_pos - p0 + 1u);
+
+        // 1. Each thread computes the dot product for one KV position in this 64-position tile
+        float score = -3.402823466e+38;
+        if (tid < tile_len) {
+            const uint kp_base = layer_base + (p0 + tid) * pos_stride + kv_h * half_hd;
+            float dot_val = 0.0;
+            for (uint i = 0u; i < half_hd; ++i) {
+                vec2 kv = unpackHalf2x16(k_cache[kp_base + i]);
+                dot_val += s_q[2u * i] * kv.x + s_q[2u * i + 1u] * kv.y;
+            }
+            score = dot_val * pc.attn_scale;
+            if (pc.logit_softcap > 0.0) {
+                score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+            }
+        }
+        s_scores[tid] = score;
+        s_red[tid] = score;
+        barrier();
+
+        // 2. Parallel max reduction across tile
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                s_red[tid] = max(s_red[tid], s_red[tid + s]);
+            }
+            barrier();
+        }
+        const float m_tile = s_red[0];
+        barrier();  // Ensure all waves read s_red[0] before wave 0 overwrites s_red[0]
+        const float m_new = max(m_prev, m_tile);
+        const float alpha = (l_prev > 0.0) ? exp(m_prev - m_new) : 0.0;
+
+        // 3. Exponentiate tile weights and parallel sum reduction
+        // Clamp exponent input before exp() so speculative SIMD execution on inactive lanes
+        // (e.g. mobile GPU / Lavapipe fast-math exp) can never produce exp(-Inf) -> NaN.
+        float diff = (tid < tile_len) ? max(s_scores[tid] - m_new, -88.0) : -88.0;
+        float w_j = (tid < tile_len) ? exp(diff) : 0.0;
+        s_scores[tid] = w_j;
+        s_red[tid] = w_j;
+        barrier();
+
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                s_red[tid] += s_red[tid + s];
+            }
+            barrier();
+        }
+        const float l_tile = s_red[0];
+        l_prev = l_prev * alpha + l_tile;
+        m_prev = m_new;
+
+        // 4. Coalesced weighted V accumulation across head_dim
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint d = tid + k * 64u;
+            if (d < pc.head_dim) {
+                float acc = out_v[k] * alpha;
+                const uint d_pair = d >> 1u;
+                const uint lane = d & 1u;
+                uint vp_idx = layer_base + p0 * pos_stride + kv_h * half_hd + d_pair;
+                for (uint j = 0u; j < tile_len; ++j) {
+                    vec2 vv = unpackHalf2x16(v_cache[vp_idx]);
+                    acc += s_scores[j] * ((lane == 0u) ? vv.x : vv.y);
+                    vp_idx += pos_stride;
+                }
+                out_v[k] = acc;
+            }
+        }
+        barrier();
+    }
+
+    const float inv_l = (l_prev > 0.0) ? (1.0 / l_prev) : 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint d = tid + k * 64u;
+        if (d < pc.head_dim) {
+            out_buf[q_base + d] = out_v[k] * inv_l;
+        }
+    }
+}

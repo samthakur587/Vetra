@@ -1,0 +1,132 @@
+#version 450
+
+// Packed Q4Block4x32 (72 bytes = 18 uints) matrix-vector / matrix-matrix multiplication.
+// Unrolled 2 row-blocks (8 output rows) per workgroup with 64 threads collaborating across K.
+// Supports optional bias and fused residual addition.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint slice_rows;
+    uint x_offset;
+    uint has_bias;
+    uint add_residual;
+    uint reserved;
+} pc;
+
+shared vec4 sdata0[64];
+shared vec4 sdata1[64];
+
+vec4 eval_block4(uint blk_base, uint word, vec4 xlo, vec4 xhi) {
+    vec2 s01 = unpackHalf2x16(w[blk_base + 0u]);
+    vec2 s23 = unpackHalf2x16(w[blk_base + 1u]);
+    vec4 sc = vec4(s01, s23);
+
+    vec4 dots;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint p = w[blk_base + 2u + r * 4u + word];
+        vec4 qlo = vec4(
+            float(int(p & 0xFu) - 8),
+            float(int((p >> 8u) & 0xFu) - 8),
+            float(int((p >> 16u) & 0xFu) - 8),
+            float(int((p >> 24u) & 0xFu) - 8)
+        );
+        vec4 qhi = vec4(
+            float(int((p >> 4u) & 0xFu) - 8),
+            float(int((p >> 12u) & 0xFu) - 8),
+            float(int((p >> 20u) & 0xFu) - 8),
+            float(int((p >> 28u) & 0xFu) - 8)
+        );
+        dots[r] = dot(qlo, xlo) + dot(qhi, xhi);
+    }
+    return dots * sc;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rb0 = gl_WorkGroupID.x * 2u;
+    const uint rb1 = rb0 + 1u;
+    const uint t = gl_WorkGroupID.y;
+
+    const uint row_blocks = (pc.slice_rows + 3u) >> 2u;
+    if (rb0 >= row_blocks) return;
+    const bool has_rb1 = (rb1 < row_blocks);
+
+    const uint n_groups = pc.in_dim >> 5u;
+    const uint total_words = n_groups << 2u;
+    const uint x_row_base = pc.x_offset + t * pc.in_dim;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    for (uint idx = tid; idx < total_words; idx += 64u) {
+        const uint g = idx >> 2u;
+        const uint word = idx & 3u;
+        const uint xb = x_row_base + (g << 5u) + (word << 2u);
+
+        vec4 xlo = vec4(x[xb + 0u], x[xb + 1u], x[xb + 2u], x[xb + 3u]);
+        vec4 xhi = vec4(x[xb + 16u], x[xb + 17u], x[xb + 18u], x[xb + 19u]);
+
+        acc0 += eval_block4((rb0 * n_groups + g) * 18u, word, xlo, xhi);
+        if (has_rb1) {
+            acc1 += eval_block4((rb1 * n_groups + g) * 18u, word, xlo, xhi);
+        }
+    }
+
+    sdata0[tid] = acc0;
+    sdata1[tid] = acc1;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata0[tid] += sdata0[tid + s];
+            if (has_rb1) {
+                sdata1[tid] += sdata1[tid + s];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        vec4 v0 = sdata0[0];
+        const uint y_row_base = t * pc.out_dim + pc.row_offset;
+        const uint o0 = rb0 * 4u;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint lr = o0 + r;
+            if (lr < pc.slice_rows) {
+                float val = v0[r];
+                if (pc.has_bias != 0u) val += bias[pc.row_offset + lr];
+                if (pc.add_residual != 0u) {
+                    y[y_row_base + lr] += val;
+                } else {
+                    y[y_row_base + lr] = val;
+                }
+            }
+        }
+
+        if (has_rb1) {
+            vec4 v1 = sdata1[0];
+            const uint o1 = rb1 * 4u;
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint lr = o1 + r;
+                if (lr < pc.slice_rows) {
+                    float val = v1[r];
+                    if (pc.has_bias != 0u) val += bias[pc.row_offset + lr];
+                    if (pc.add_residual != 0u) {
+                        y[y_row_base + lr] += val;
+                    } else {
+                        y[y_row_base + lr] = val;
+                    }
+                }
+            }
+        }
+    }
+}

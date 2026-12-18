@@ -1,0 +1,17 @@
+build/
+build-*/
+.venv/
+__pycache__/
+*.pyc
+*.llmpk
+*.bin
+*.npy
+.cache/
+.DS_Store
+compile_commands.json
+bindings/android/.gradle/
+bindings/android/local.properties
+bindings/android/**/build/
+bindings/android/**/.cxx/
+qwen3-0.6b-int4.mengine
+qwen3-0.6b-int8.mengine

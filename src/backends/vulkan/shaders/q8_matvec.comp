@@ -1,0 +1,128 @@
+#version 450
+
+// GPU-aligned INT8 group-32 (36 bytes = 9 uints: 1 FP32 scale + 8 packed int8x4) matvec/GEMM.
+// Computes 4 consecutive output rows per workgroup with 64 threads collaborating across K.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, binding = 3) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint in_dim;
+    uint out_dim;
+    uint row_offset;
+    uint slice_rows;
+    uint x_offset;
+    uint has_bias;
+    uint add_residual;
+    uint reserved;
+} pc;
+
+shared vec4 sdata[64];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint o0 = gl_WorkGroupID.x * 4u;
+    const uint t = gl_WorkGroupID.y;
+
+    if (o0 >= pc.slice_rows) return;
+
+    const uint n_groups = pc.in_dim >> 5u;
+    const uint total_words = n_groups << 3u;
+    const uint x_row_base = pc.x_offset + t * pc.in_dim;
+    const uint row_stride = n_groups * 9u;
+
+    const bool valid1 = (o0 + 1u < pc.slice_rows);
+    const bool valid2 = (o0 + 2u < pc.slice_rows);
+    const bool valid3 = (o0 + 3u < pc.slice_rows);
+
+    const uint b0 = (o0 + 0u) * row_stride;
+    const uint b1 = (o0 + 1u) * row_stride;
+    const uint b2 = (o0 + 2u) * row_stride;
+    const uint b3 = (o0 + 3u) * row_stride;
+
+    vec4 acc = vec4(0.0);
+
+    for (uint idx = tid; idx < total_words; idx += 64u) {
+        const uint g = idx >> 3u;
+        const uint j = idx & 7u;
+        const uint xb = x_row_base + (g << 5u) + (j << 2u);
+        vec4 xv = vec4(x[xb + 0u], x[xb + 1u], x[xb + 2u], x[xb + 3u]);
+
+        const uint g_off = g * 9u;
+        {
+            float sc = uintBitsToFloat(w[b0 + g_off]);
+            int p = int(w[b0 + g_off + 1u + j]);
+            vec4 qv = vec4(
+                float(bitfieldExtract(p, 0, 8)),
+                float(bitfieldExtract(p, 8, 8)),
+                float(bitfieldExtract(p, 16, 8)),
+                float(bitfieldExtract(p, 24, 8))
+            );
+            acc.x += dot(qv, xv) * sc;
+        }
+        if (valid1) {
+            float sc = uintBitsToFloat(w[b1 + g_off]);
+            int p = int(w[b1 + g_off + 1u + j]);
+            vec4 qv = vec4(
+                float(bitfieldExtract(p, 0, 8)),
+                float(bitfieldExtract(p, 8, 8)),
+                float(bitfieldExtract(p, 16, 8)),
+                float(bitfieldExtract(p, 24, 8))
+            );
+            acc.y += dot(qv, xv) * sc;
+        }
+        if (valid2) {
+            float sc = uintBitsToFloat(w[b2 + g_off]);
+            int p = int(w[b2 + g_off + 1u + j]);
+            vec4 qv = vec4(
+                float(bitfieldExtract(p, 0, 8)),
+                float(bitfieldExtract(p, 8, 8)),
+                float(bitfieldExtract(p, 16, 8)),
+                float(bitfieldExtract(p, 24, 8))
+            );
+            acc.z += dot(qv, xv) * sc;
+        }
+        if (valid3) {
+            float sc = uintBitsToFloat(w[b3 + g_off]);
+            int p = int(w[b3 + g_off + 1u + j]);
+            vec4 qv = vec4(
+                float(bitfieldExtract(p, 0, 8)),
+                float(bitfieldExtract(p, 8, 8)),
+                float(bitfieldExtract(p, 16, 8)),
+                float(bitfieldExtract(p, 24, 8))
+            );
+            acc.w += dot(qv, xv) * sc;
+        }
+    }
+
+    sdata[tid] = acc;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        vec4 v = sdata[0];
+        const uint y_row_base = t * pc.out_dim + pc.row_offset;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint lr = o0 + r;
+            if (lr < pc.slice_rows) {
+                float val = v[r];
+                if (pc.has_bias != 0u) val += bias[pc.row_offset + lr];
+                if (pc.add_residual != 0u) {
+                    y[y_row_base + lr] += val;
+                } else {
+                    y[y_row_base + lr] = val;
+                }
+            }
+        }
+    }
+}
